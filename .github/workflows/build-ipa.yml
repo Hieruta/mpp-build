@@ -1,0 +1,231 @@
+name: Build Mobile Phone Proxy IPA
+
+'on':
+  workflow_dispatch:
+    inputs:
+      route:
+        description: 'cellular = require cellular; default = comparison using system routing'
+        required: true
+        default: cellular
+        type: choice
+        options:
+          - cellular
+          - default
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      PROBE_ROUTE: ${{ inputs.route }}
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the reviewed upstream revision
+        uses: actions/checkout@v4
+        with:
+          repository: stepanic/mobile-phone-proxy
+          ref: 23b009febe6038ff561d863b024359415310f99c
+          path: source
+          persist-credentials: false
+
+      - name: Prepare build tools
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          cp source/LICENSE output/LICENSE.upstream.txt
+          test -d "$DEVELOPER_DIR"
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          {
+            printf 'Source: %s\n' "$(git -C source rev-parse HEAD)"
+            printf 'Route: %s\n' "$PROBE_ROUTE"
+            printf 'Run: %s\n' "$GITHUB_RUN_ID"
+            xcodebuild -version
+            xcodegen --version
+          } > output/build-info.txt
+
+      - name: Apply same-iPhone experiment changes
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          mode = os.environ['PROBE_ROUTE']
+          if mode not in ('cellular', 'default'):
+              raise SystemExit('Unsupported route')
+          root = Path('source/ios')
+
+          def once(text, old, new):
+              count = text.count(old)
+              if count != 1:
+                  raise SystemExit(f'Patch anchor count {count}, expected 1: {old[:90]!r}')
+              return text.replace(old, new, 1)
+
+          project = root / 'project.yml'
+          text = project.read_text()
+          text = once(text, 'SWIFT_VERSION: "5.9"', 'SWIFT_VERSION: "5.0"')
+          text = once(text, 'MPPRelayURL: https://mpp-relay.d-o-m.workers.dev', 'MPPRelayURL: ""')
+          text = once(text, 'CFBundleDisplayName: Mobile Phone Proxy',
+                      f'CFBundleDisplayName: MPP {mode.capitalize()}')
+          project.write_text(text)
+
+          handler = root / 'MobilePhoneProxy/HTTPProxyHandler.swift'
+          text = handler.read_text()
+          text = once(text, 'forceCellular: true)',
+                      'forceCellular: ' + ('true' if mode == 'cellular' else 'false') + ')')
+          # Remove only the real-device retry in the .failed case. Both modes
+          # get one attempt: the cellular mode must never retry on default routing.
+          text, count = re.subn(
+              r'                #if !targetEnvironment\(simulator\)\n'
+              r'                if forceCellular \{.*?                #endif\n',
+              '', text, flags=re.S)
+          if count != 1:
+              raise SystemExit(f'Expected one fallback block, got {count}')
+          if 'forceCellular: false)' in text and mode == 'cellular':
+              raise SystemExit('A default-route call remains')
+          text = once(text,
+              '        let upstream = NWConnection(host: NWEndpoint.Host(req.host), port: nwPort,\n',
+              '        let requestID = String(UUID().uuidString.prefix(8))\n'
+              '        let routeMode = forceCellular ? "cellular" : "default"\n'
+              '        let upstream = NWConnection(host: NWEndpoint.Host(req.host), port: nwPort,\n')
+          text = once(text,
+              '        upstream.stateUpdateHandler = { state in\n',
+              r'''        upstream.pathUpdateHandler = { path in
+                      server.logLine("[\(requestID)] PATH mode=\(routeMode) host=\(req.host) status=\(path.status) cellular=\(path.usesInterfaceType(.cellular)) wifi=\(path.usesInterfaceType(.wifi)) other=\(path.usesInterfaceType(.other))")
+                  }
+
+                  upstream.stateUpdateHandler = { state in
+          ''')
+          text = once(text,
+              '            case .ready:\n                if req.isConnect {\n',
+              r'''            case .ready:
+                          guard let path = upstream.currentPath else {
+                              server.logLine("[\(requestID)] REJECTED: no path information")
+                              sendErrorAndClose(client, status: "502 Bad Gateway", server: server, upstream: upstream)
+                              return
+                          }
+                          let cellular = path.usesInterfaceType(.cellular)
+                          server.logLine("[\(requestID)] READY mode=\(routeMode) host=\(req.host):\(req.port) cellular=\(cellular) wifi=\(path.usesInterfaceType(.wifi)) other=\(path.usesInterfaceType(.other))")
+                          if forceCellular && !cellular {
+                              server.logLine("[\(requestID)] REJECTED: cellular path not confirmed")
+                              sendErrorAndClose(client, status: "502 Bad Gateway", server: server, upstream: upstream)
+                              return
+                          }
+                          if req.isConnect {
+          ''')
+          text = once(text,
+              '            case .failed(let err):\n',
+              r'''            case .waiting(let err):
+                          server.logLine("[\(requestID)] WAITING mode=\(routeMode) host=\(req.host): \(err)")
+                      case .failed(let err):
+                          server.logLine("[\(requestID)] FAILED mode=\(routeMode) host=\(req.host): \(err); no fallback")
+          ''')
+          text = once(text,
+              '        upstream.start(queue: queue)\n',
+              r'''        upstream.start(queue: queue)
+                  queue.asyncAfter(deadline: .now() + 30) { [weak upstream] in
+                      guard let upstream else { return }
+                      switch upstream.state {
+                      case .ready, .failed, .cancelled:
+                          return
+                      default:
+                          server.logLine("[\(requestID)] TIMEOUT mode=\(routeMode) host=\(req.host); no fallback")
+                          upstream.stateUpdateHandler = nil
+                          sendErrorAndClose(client, status: "504 Gateway Timeout", server: server, upstream: upstream)
+                      }
+                  }
+          ''')
+          handler.write_text(text)
+
+          server = root / 'MobilePhoneProxy/ProxyServer.swift'
+          text = server.read_text()
+          text = once(text, '            params.includePeerToPeer = false\n',
+                      '            params.includePeerToPeer = false\n'
+                      '            params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: nwPort)\n')
+          text = once(text, 'self.append("Listening on port \\(self.port)")',
+                      'self.append("Listening on 127.0.0.1:\\(self.port); mode=' + mode + '")')
+          text = once(text,
+              '    func handleControl(path: String) -> (status: String, json: String) {\n',
+              '    func handleControl(path: String) -> (status: String, json: String) {\n'
+              '        guard path == "/__status" || path == "/__log" else {\n'
+              '            return ("404 Not Found", #"{"error":"disabled in this experiment"}"#)\n'
+              '        }\n')
+          server.write_text(text)
+
+          view = root / 'MobilePhoneProxy/ContentView.swift'
+          text = view.read_text()
+          start = '\n                if server.isRunning {\n'
+          end = '\n                Section("Log") {'
+          if text.count(start) != 1 or text.count(end) != 1:
+              raise SystemExit('Unexpected ContentView structure')
+          first = text.index(start)
+          last = text.index(end, first)
+          # Replace upstream's Wi-Fi-OFF / Tailscale instructions and remote
+          # rotation controls with the endpoint used in this same-phone test.
+          replacement = r'''
+                          if server.isRunning {
+                              Section("Reynard") {
+                                  Text("HTTP proxy: 127.0.0.1:\(server.port)")
+                                      .textSelection(.enabled)
+                                  Text("Egress mode: __MODE__")
+                                  Text("Keep Wi-Fi and LocalDevVPN enabled.")
+                                      .font(.caption)
+                              }
+                          }
+          '''.replace('__MODE__', mode)
+          view.write_text(text[:first] + replacement + text[last:])
+          print(f'Applied experiment changes: route={mode}, loopback listener, no fallback')
+          PY
+          git -C source diff --check
+          git -C source diff > output/source-changes.patch
+
+      - name: Generate the Xcode project
+        working-directory: source/ios
+        run: xcodegen generate
+
+      - name: Build without an Apple signing identity
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project source/ios/MobilePhoneProxy.xcodeproj \
+            -scheme MobilePhoneProxy \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM= \
+            SWIFT_VERSION=5.0 \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            build 2>&1 | tee output/xcodebuild.log
+
+      - name: Package an IPA for AltStore
+        run: |
+          set -euo pipefail
+          task_app=build/DerivedData/Build/Products/Release-iphoneos/MobilePhoneProxy.app
+          test -f "$task_app/Info.plist"
+          mkdir -p build/Payload
+          ditto "$task_app" build/Payload/MobilePhoneProxy.app
+          ditto -c -k --keepParent build/Payload "output/MobilePhoneProxy-${PROBE_ROUTE}-unsigned.ipa"
+          unzip -tq "output/MobilePhoneProxy-${PROBE_ROUTE}-unsigned.ipa"
+          cd output
+          shasum -a 256 "MobilePhoneProxy-${PROBE_ROUTE}-unsigned.ipa" > SHA256SUMS.txt
+
+      - name: Upload IPA, source patch, and build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MobilePhoneProxy-${{ inputs.route }}-${{ github.run_number }}
+          path: output/
+          if-no-files-found: warn
+          retention-days: 7
